@@ -1,6 +1,8 @@
 name: Verify DIYPets distribution candidates
 on:
   pull_request:
+  repository_dispatch:
+    types: [diypets-stable-release]
   workflow_dispatch:
     inputs:
       version:
@@ -43,7 +45,7 @@ jobs:
           persist-credentials: false
       - name: Verify public release archives and generate recipes
         env:
-          VERSION: ${{ inputs.version }}
+          VERSION: ${{ github.event_name == 'repository_dispatch' && github.event.client_payload.version || inputs.version }}
         run: |
           set -euo pipefail
           python3 scripts/test_promote_distribution.py
@@ -214,7 +216,7 @@ jobs:
 
   brew-propose:
     needs: [generate, brew]
-    if: github.repository == 'smresponsibilities/homebrew-tap' && github.ref == 'refs/heads/main' && vars.BREW_AUTO_PROPOSE == 'true' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.promote))
+    if: github.repository == 'smresponsibilities/homebrew-tap' && github.ref == 'refs/heads/main' && vars.BREW_AUTO_PROPOSE == 'true' && (github.event_name == 'schedule' || github.event_name == 'repository_dispatch' || (github.event_name == 'workflow_dispatch' && inputs.promote))
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -262,7 +264,7 @@ jobs:
 
   aur-publish:
     needs: [generate, arch, aur-name-check]
-    if: github.repository == 'smresponsibilities/homebrew-tap' && github.ref == 'refs/heads/main' && vars.AUR_AUTO_PUBLISH == 'true' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.promote))
+    if: github.repository == 'smresponsibilities/homebrew-tap' && github.ref == 'refs/heads/main' && vars.AUR_AUTO_PUBLISH == 'true' && (github.event_name == 'schedule' || github.event_name == 'repository_dispatch' || (github.event_name == 'workflow_dispatch' && inputs.promote))
     runs-on: ubuntu-24.04
     environment: aur
     steps:
