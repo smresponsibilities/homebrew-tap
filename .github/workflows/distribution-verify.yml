@@ -7,10 +7,17 @@ on:
         description: Stable version (blank means latest)
         required: false
         type: string
+      promote:
+        description: Allow enabled registry promotion after successful gates
+        type: boolean
+        default: false
   schedule:
     - cron: '37 3 * * *'
 permissions:
   contents: read
+concurrency:
+  group: distribution-${{ github.event_name == 'pull_request' && github.ref || 'stable' }}
+  cancel-in-progress: false
 jobs:
   download-metrics:
     runs-on: ubuntu-24.04
@@ -27,6 +34,7 @@ jobs:
           name: diypets-download-metrics
           path: download-metrics.json
           if-no-files-found: error
+          retention-days: 90
   generate:
     runs-on: ubuntu-24.04
     steps:
@@ -38,6 +46,7 @@ jobs:
           VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
+          python3 scripts/test_promote_distribution.py
           python3 scripts/prepare_diypets.py --version "$VERSION"
           ruby -c candidate/Formula/diypets.rb
           bash -n candidate/aur/PKGBUILD
@@ -103,6 +112,7 @@ jobs:
         run: |
           set -euo pipefail
           docker run --rm -v "$PWD/candidate/aur:/work" archlinux:base-devel bash -euc '
+            set -o pipefail
             pacman -Syu --noconfirm --needed sudo rust pkgconf namcap gtk3 libayatana-appindicator libx11 libxcb libxkbcommon libxkbcommon-x11 libglvnd wayland xdotool
             useradd -m builder
             mkdir -p /home/builder/pkg
@@ -201,3 +211,97 @@ jobs:
           name: nix-package-evidence
           path: candidate/nix/
           if-no-files-found: error
+
+  brew-propose:
+    needs: [generate, brew]
+    if: github.repository == 'smresponsibilities/homebrew-tap' && github.ref == 'refs/heads/main' && vars.BREW_AUTO_PROPOSE == 'true' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.promote))
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: distribution-candidate
+          path: candidate
+      - id: plan
+        run: python3 scripts/promote_distribution.py brew
+      - name: Propose only the tested formula; never force push or merge
+        if: steps.plan.outputs.update == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.plan.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          branch="automation/diypets-$VERSION"
+          if [[ "$(gh pr list --state all --head "$branch" --json number --jq 'length')" != 0 ]]; then
+            echo "An update PR already exists for this version; no duplicate."
+            exit 0
+          fi
+          gh auth setup-git
+          git config user.name 'diypets-distribution[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          if git ls-remote --exit-code --heads origin "refs/heads/$branch" >/dev/null; then
+            git fetch origin "refs/heads/$branch:refs/remotes/origin/$branch"
+            git show "origin/$branch:Formula/diypets.rb" | cmp - candidate/Formula/diypets.rb
+            test "$(git diff --name-only "origin/main...origin/$branch")" = Formula/diypets.rb
+          else
+            git switch -c "$branch"
+            cp candidate/Formula/diypets.rb Formula/diypets.rb
+            git add Formula/diypets.rb
+            git commit -m "diypets $VERSION: verified release update"
+            git push origin "HEAD:refs/heads/$branch"
+          fi
+          gh pr create --base main --head "$branch" --title "diypets $VERSION" --body "Generated from stable release assets; macOS and Linux Homebrew install, smoke tests and removal passed in Actions run $GITHUB_RUN_ID. Review before merging."
+
+  aur-publish:
+    needs: [generate, arch, aur-name-check]
+    if: github.repository == 'smresponsibilities/homebrew-tap' && github.ref == 'refs/heads/main' && vars.AUR_AUTO_PUBLISH == 'true' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.promote))
+    runs-on: ubuntu-24.04
+    environment: aur
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: distribution-candidate
+          path: candidate
+      - uses: actions/download-artifact@v4
+        with:
+          name: verified-aur-recipe
+          path: verified
+      - name: Check maintainer and push only verified source recipes
+        shell: bash
+        env:
+          AUR_SSH_KEY: ${{ secrets.AUR_SSH_KEY }}
+          AUR_KNOWN_HOSTS: ${{ vars.AUR_KNOWN_HOSTS }}
+          AUR_MAINTAINER: ${{ vars.AUR_MAINTAINER }}
+        run: |
+          set -euo pipefail
+          test -n "$AUR_SSH_KEY" && test -n "$AUR_KNOWN_HOSTS" && test -n "$AUR_MAINTAINER"
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          umask 077
+          printf '%s\n' "$AUR_SSH_KEY" > "$tmp/key"
+          printf '%s\n' "$AUR_KNOWN_HOSTS" > "$tmp/known_hosts"
+          unset AUR_SSH_KEY
+          ssh-keygen -F aur.archlinux.org -f "$tmp/known_hosts" >/dev/null
+          export GIT_SSH_COMMAND="ssh -i $tmp/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$tmp/known_hosts -o GlobalKnownHostsFile=/dev/null"
+          git clone ssh://aur@aur.archlinux.org/diypets.git aur-repo
+          export GITHUB_OUTPUT="$tmp/plan"
+          python3 scripts/promote_distribution.py aur
+          if ! grep -qx 'update=true' "$tmp/plan"; then exit 0; fi
+          version=$(sed -n 's/^version=//p' "$tmp/plan")
+          cp verified/PKGBUILD verified/.SRCINFO aur-repo/
+          git -C aur-repo config user.name "$AUR_MAINTAINER"
+          git -C aur-repo config user.email "$AUR_MAINTAINER@users.noreply.aur.archlinux.org"
+          git -C aur-repo add PKGBUILD .SRCINFO
+          git -C aur-repo commit -m "Update diypets to $version"
+          git -C aur-repo push origin HEAD:master
