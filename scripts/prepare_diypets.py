@@ -141,13 +141,18 @@ license=('MIT' 'Apache-2.0')
 depends=('glibc' 'gcc-libs' 'gtk3' 'libayatana-appindicator' 'libx11' 'libxcb' 'libxkbcommon' 'libxkbcommon-x11' 'libglvnd' 'wayland' 'xdotool')
 conflicts=('diypets-bin')
 makedepends=('rust' 'cargo' 'pkgconf')
-options=('!strip' '!debug')
+options=('!strip' '!debug' '!lto')
 source=("diypets-$pkgver.tar.gz::{source_url}")
 sha256sums=('{source_sha}')
 
+prepare() {{
+  cd "$srcdir/diypets-$pkgver"
+  cargo fetch --locked --target host-tuple
+}}
+
 build() {{
   cd "$srcdir/diypets-$pkgver"
-  cargo build --locked --release --bins
+  cargo build --frozen --release --bins
 }}
 
 check() {{
