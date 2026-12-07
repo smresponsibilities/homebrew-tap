@@ -1,0 +1,11 @@
+# Distribution release verification
+
+The existing published formula stays unchanged until the candidate passes installation checks. This PR does not list a new package in AUR or Homebrew/core.
+
+Run the workflow to fetch the current published stable release and validate both archives against the release checksum files and GitHub asset digests. The candidate retains all three executables and the release assets in a single libexec directory. The workflow tests the candidate on Apple Silicon macOS, Ubuntu x86_64, and an Arch Linux container. AUR's .SRCINFO is produced by makepkg rather than hand-written. Native GUI rendering, upgrade tests and clean hardware permission tests are separate gates.
+
+After all three jobs succeed, commit the exact generated Formula/diypets.rb from the artifact, review the diff, and merge. For AUR, check package-name availability and policy before pushing only PKGBUILD and .SRCINFO using the maintainer's AUR account and SSH key. Do not upload built binary archives to AUR. The daily schedule generates verified candidates; it does not yet publish automatically.
+
+Clickless is intentionally not generated until its own published stable macOS and Linux archives exist and its permissions/desktop limitations are documented. Do not substitute expiring CI artifacts.
+
+References: https://docs.brew.sh/Formula-Cookbook and https://wiki.archlinux.org/title/AUR_submission_guidelines.

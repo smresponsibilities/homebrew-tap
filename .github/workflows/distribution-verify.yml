@@ -1,0 +1,118 @@
+name: Verify DIYPets distribution candidates
+on:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Stable version (blank means latest)
+        required: false
+        type: string
+  schedule:
+    - cron: '37 3 * * *'
+permissions:
+  contents: read
+jobs:
+  generate:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify public release archives and generate recipes
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          python3 scripts/prepare_diypets.py --version "$VERSION"
+          ruby -c candidate/Formula/diypets.rb
+          bash -n candidate/aur/PKGBUILD
+      - uses: actions/upload-artifact@v4
+        with:
+          name: distribution-candidate
+          path: candidate
+          if-no-files-found: error
+  brew:
+    needs: generate
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      HOMEBREW_NO_ANALYTICS: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: distribution-candidate
+          path: candidate
+      - name: Linux native desktop prerequisites
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-0t64 libayatana-appindicator3-1 libxdo3 libgl1 libegl1 libxkbcommon-x11-0 libxcb-shape0 libxcb-xfixes0 libxcb-render0
+      - name: Set up Homebrew on Linux
+        if: runner.os == 'Linux'
+        run: |
+          if ! test -x /home/linuxbrew/.linuxbrew/bin/brew; then
+            NONINTERACTIVE=1 /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+          fi
+          echo /home/linuxbrew/.linuxbrew/bin >> "$GITHUB_PATH"
+          echo /home/linuxbrew/.linuxbrew/sbin >> "$GITHUB_PATH"
+      - name: Install and test the exact generated formula
+        shell: bash
+        run: |
+          set -euo pipefail
+          brew tap smresponsibilities/tap "$GITHUB_WORKSPACE"
+          cp candidate/Formula/diypets.rb "$(brew --repository smresponsibilities/tap)/Formula/diypets.rb"
+          brew install --formula smresponsibilities/tap/diypets
+          brew test smresponsibilities/tap/diypets
+          diypets --version
+          diypets --check-builtins
+          diypets-settings --check-builtins
+          test -x "$(command -v diypets-creator)"
+          brew uninstall smresponsibilities/tap/diypets
+  arch:
+    needs: generate
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: distribution-candidate
+          path: candidate
+      - name: Build and install package inside Arch Linux
+        run: |
+          set -euo pipefail
+          docker run --rm -v "$PWD/candidate/aur:/work" archlinux:base-devel bash -euc '
+            pacman -Syu --noconfirm --needed sudo gtk3 libayatana-appindicator libx11 libxcb libxkbcommon libxkbcommon-x11 libglvnd wayland xdotool
+            useradd -m builder
+            mkdir -p /home/builder/pkg
+            cp /work/PKGBUILD /home/builder/pkg/
+            chown -R builder:builder /home/builder/pkg
+            cd /home/builder/pkg
+            runuser -u builder -- makepkg --noconfirm
+            runuser -u builder -- makepkg --printsrcinfo > /work/.SRCINFO
+            pacman -U --noconfirm ./diypets-bin-*.pkg.tar.zst
+            for binary in diypets diypets-settings diypets-creator; do
+              ldd "/usr/lib/diypets/$binary" | tee "/tmp/$binary.ldd"
+              if grep -q "not found" "/tmp/$binary.ldd"; then exit 1; fi
+            done
+            runuser -u builder -- diypets --version
+            runuser -u builder -- diypets --check-builtins
+            runuser -u builder -- diypets-settings --check-builtins
+            test -x /usr/bin/diypets-creator
+            pacman -R --noconfirm diypets-bin
+            test ! -e /usr/bin/diypets
+            chmod 644 /work/.SRCINFO
+          '
+      - uses: actions/upload-artifact@v4
+        with:
+          name: verified-aur-recipe
+          path: |
+            candidate/aur/PKGBUILD
+            candidate/aur/.SRCINFO
+          include-hidden-files: true
+          if-no-files-found: error
