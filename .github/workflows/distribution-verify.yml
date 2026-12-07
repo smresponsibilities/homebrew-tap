@@ -12,6 +12,21 @@ on:
 permissions:
   contents: read
 jobs:
+  download-metrics:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Snapshot official download counters
+        run: python3 scripts/download_metrics.py
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: diypets-download-metrics
+          path: download-metrics.json
+          if-no-files-found: error
   generate:
     runs-on: ubuntu-24.04
     steps:
@@ -78,6 +93,7 @@ jobs:
   arch:
     needs: generate
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -87,7 +103,7 @@ jobs:
         run: |
           set -euo pipefail
           docker run --rm -v "$PWD/candidate/aur:/work" archlinux:base-devel bash -euc '
-            pacman -Syu --noconfirm --needed sudo gtk3 libayatana-appindicator libx11 libxcb libxkbcommon libxkbcommon-x11 libglvnd wayland xdotool
+            pacman -Syu --noconfirm --needed sudo rust pkgconf gtk3 libayatana-appindicator libx11 libxcb libxkbcommon libxkbcommon-x11 libglvnd wayland xdotool
             useradd -m builder
             mkdir -p /home/builder/pkg
             cp /work/PKGBUILD /home/builder/pkg/
@@ -95,7 +111,7 @@ jobs:
             cd /home/builder/pkg
             runuser -u builder -- makepkg --noconfirm
             runuser -u builder -- makepkg --printsrcinfo > /work/.SRCINFO
-            pacman -U --noconfirm ./diypets-bin-*.pkg.tar.zst
+            pacman -U --noconfirm ./diypets-[0-9]*.pkg.tar.zst
             for binary in diypets diypets-settings diypets-creator; do
               ldd "/usr/lib/diypets/$binary" | tee "/tmp/$binary.ldd"
               if grep -q "not found" "/tmp/$binary.ldd"; then exit 1; fi
@@ -104,7 +120,7 @@ jobs:
             runuser -u builder -- diypets --check-builtins
             runuser -u builder -- diypets-settings --check-builtins
             test -x /usr/bin/diypets-creator
-            pacman -R --noconfirm diypets-bin
+            pacman -R --noconfirm diypets
             test ! -e /usr/bin/diypets
             chmod 644 /work/.SRCINFO
           '

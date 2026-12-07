@@ -9,3 +9,7 @@ After all three jobs succeed, commit the exact generated Formula/diypets.rb from
 Clickless is intentionally not generated until its own published stable macOS and Linux archives exist and its permissions/desktop limitations are documented. Do not substitute expiring CI artifacts.
 
 References: https://docs.brew.sh/Formula-Cookbook and https://wiki.archlinux.org/title/AUR_submission_guidelines.
+
+## Confirmed v0.4.3 compatibility findings
+
+The published Linux binary imports GLIBC_2.43 and libxdo.so.3. The Ubuntu 24.04 Homebrew gate failed and Arch's xdotool now provides libxdo.so.4. Do not bypass these with symlinks or substitute an unpublished build. The Arch candidate is therefore a native source package named `diypets` (not `diypets-bin`), compiling with current Arch libraries. The Linux Homebrew gate stays blocking pending a new compatible stable release. The Windows release-hardening PR already pins Ubuntu 24.04 and audits glibc <= 2.39; it must pass all release gates before the next release. The independent download metrics job records observed GitHub asset counters and crates.io crate downloads; checksum/skill assets are separated from executable archives. Counts include automated downloads and upgrades and are not unique users.

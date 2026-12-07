@@ -129,31 +129,46 @@ end
 '''
 
 
-def pkgbuild(version, assets):
+def pkgbuild(version, source_url, source_sha):
     return f'''# Maintainer: Shivam Mahajan
-pkgname=diypets-bin
+pkgname=diypets
 pkgver={version}
 pkgrel=1
-pkgdesc='Desktop mascot engine with pet studio and MCP server (prebuilt)'
+pkgdesc='Desktop mascot engine with pet studio and MCP server'
 arch=('x86_64')
 url='https://shivammahajan.com/diypets/'
 license=('MIT' 'Apache-2.0')
 depends=('glibc' 'gcc-libs' 'gtk3' 'libayatana-appindicator' 'libx11' 'libxcb' 'libxkbcommon' 'libxkbcommon-x11' 'libglvnd' 'wayland' 'xdotool')
-provides=("diypets=$pkgver")
-conflicts=('diypets')
+conflicts=('diypets-bin')
+makedepends=('rust' 'cargo' 'pkgconf')
 options=('!strip' '!debug')
-source=('{assets["linux"]["url"]}')
-sha256sums=('{assets["linux"]["sha256"]}')
+source=("diypets-$pkgver.tar.gz::{source_url}")
+sha256sums=('{source_sha}')
+
+build() {{
+  cd "$srcdir/diypets-$pkgver"
+  cargo build --locked --release --bins
+}}
+
+check() {{
+  cd "$srcdir/diypets-$pkgver"
+  target/release/diypets --check-builtins
+  target/release/diypets-settings --check-builtins
+}}
 
 package() {{
-  cd "$srcdir/diypets-x86_64-unknown-linux-gnu"
+  cd "$srcdir/diypets-$pkgver"
   local name
   install -d "$pkgdir/usr/lib/diypets" "$pkgdir/usr/bin"
   for name in diypets diypets-settings diypets-creator; do
-    install -Dm755 "$name" "$pkgdir/usr/lib/diypets/$name"
+    install -Dm755 "target/release/$name" "$pkgdir/usr/lib/diypets/$name"
     ln -s "../lib/diypets/$name" "$pkgdir/usr/bin/$name"
   done
-  cp -a assets catalog_icons catalog.json "$pkgdir/usr/lib/diypets/"
+  install -d "$pkgdir/usr/lib/diypets/assets"
+  for name in dog polar_bear goat stegosaurus highland_cow; do
+    cp -a "assets/$name" "$pkgdir/usr/lib/diypets/assets/"
+  done
+  cp -a catalog_icons catalog.json "$pkgdir/usr/lib/diypets/"
   install -Dm644 LICENSE-MIT "$pkgdir/usr/share/licenses/$pkgname/LICENSE-MIT"
   install -Dm644 LICENSE-APACHE "$pkgdir/usr/share/licenses/$pkgname/LICENSE-APACHE"
   install -Dm644 CREDITS.md "$pkgdir/usr/share/doc/$pkgname/CREDITS.md"
@@ -176,8 +191,20 @@ def main():
     (args.out / "Formula").mkdir()
     (args.out / "aur").mkdir()
     (args.out / "Formula/diypets.rb").write_text(formula(version, assets), encoding="utf-8")
-    (args.out / "aur/PKGBUILD").write_text(pkgbuild(version, assets), encoding="utf-8")
-    evidence = {"version": version, "assets": assets}
+    source_url = f"https://github.com/{REPO}/archive/refs/tags/v{version}.tar.gz"
+    source = fetch(source_url)
+    source_sha = hashlib.sha256(source).hexdigest()
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "source.tar.gz"
+        path.write_bytes(source)
+        with tarfile.open(path, "r:gz") as archive:
+            files = {m.name: m for m in archive}
+            for name in ("Cargo.toml", "Cargo.lock", "src/bin/diypets.rs", "LICENSE-MIT", "LICENSE-APACHE"):
+                item = files.get(f"diypets-{version}/{name}")
+                if not item or not item.isfile() or not item.size:
+                    raise ValueError(f"Missing source member {name}")
+    (args.out / "aur/PKGBUILD").write_text(pkgbuild(version, source_url, source_sha), encoding="utf-8")
+    evidence = {"version": version, "assets": assets, "source": {"url": source_url, "sha256": source_sha}}
     (args.out / "release-evidence.json").write_text(json.dumps(evidence, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(evidence, indent=2))
 
