@@ -160,3 +160,44 @@ jobs:
           name: aur-name-check
           path: aur-name-check.json
           if-no-files-found: error
+
+  nix-candidate:
+    needs: generate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: distribution-candidate
+          path: candidate
+      - uses: cachix/install-nix-action@13d8dd58da0234aa297dedd986986ccb8e7f3e24
+      - name: Pin Nixpkgs revision and build
+        shell: bash
+        run: |
+          set -euo pipefail
+          nix flake metadata --json github:NixOS/nixpkgs/nixos-unstable > candidate/nix/nixpkgs-revision.json
+          rev=$(jq -er '.locked.rev' candidate/nix/nixpkgs-revision.json)
+          [[ "$rev" =~ ^[a-f0-9]{40}$ ]]
+          cat > candidate/nix/ci-build.nix <<EOF
+          let pkgs = import (builtins.getFlake "github:NixOS/nixpkgs/$rev") { system = "x86_64-linux"; }; in
+          pkgs.callPackage ./package.nix {}
+          EOF
+          nix-instantiate --parse candidate/nix/package.nix > /dev/null
+          nix build --impure --no-link --print-out-paths -L --file candidate/nix/ci-build.nix | tee candidate/nix/store-path.txt
+          out=$(cat candidate/nix/store-path.txt)
+          test -d "$out"
+          "$out/bin/diypets" --version
+          "$out/bin/diypets" --check-builtins
+          "$out/bin/diypets-settings" --check-builtins
+          test -x "$out/bin/diypets-creator"
+          test -s "$out/libexec/diypets/catalog.json"
+          for name in diypets diypets-settings diypets-creator; do
+            ldd "$out/libexec/diypets/$name" | tee "candidate/nix/$name.ldd"
+            if grep -q 'not found' "candidate/nix/$name.ldd"; then exit 1; fi
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: nix-package-evidence
+          path: candidate/nix/
+          if-no-files-found: error

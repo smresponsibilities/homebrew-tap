@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Generate Homebrew and AUR candidates from verified stable DIYPets release assets."""
 import argparse
+import base64
 import hashlib
 import json
 import re
@@ -208,6 +209,14 @@ def main():
                 item = files.get(f"diypets-{version}/{name}")
                 if not item or not item.isfile() or not item.size:
                     raise ValueError(f"Missing source member {name}")
+            lock = archive.extractfile(files[f"diypets-{version}/Cargo.lock"]).read()
+            if b'source = "git+' in lock:
+                raise ValueError("Git dependency requires explicit Nix output hash")
+    (args.out / "nix").mkdir()
+    (args.out / "nix/Cargo.lock").write_bytes(lock)
+    template = (Path(__file__).resolve().parent.parent / "nix" / "package.nix.in").read_text(encoding="utf-8")
+    rendered = template.replace("@VERSION@", version).replace("@SOURCE_URL@", source_url).replace("@SOURCE_HASH@", "sha256-" + base64.b64encode(bytes.fromhex(source_sha)).decode("ascii"))
+    (args.out / "nix/package.nix").write_text(rendered, encoding="utf-8")
     (args.out / "aur/PKGBUILD").write_text(pkgbuild(version, source_url, source_sha), encoding="utf-8")
     evidence = {"version": version, "assets": assets, "source": {"url": source_url, "sha256": source_sha}}
     (args.out / "release-evidence.json").write_text(json.dumps(evidence, indent=2) + "\n", encoding="utf-8")
