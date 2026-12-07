@@ -94,6 +94,9 @@ jobs:
           set -euo pipefail
           brew tap smresponsibilities/tap "$GITHUB_WORKSPACE"
           cp candidate/Formula/diypets.rb "$(brew --repository smresponsibilities/tap)/Formula/diypets.rb"
+          # Install into the runner's package manager and clean up even if ABI,
+          # headless smoke, or desktop verification fails.
+          trap 'if brew list --versions smresponsibilities/tap/diypets >/dev/null 2>&1; then brew uninstall smresponsibilities/tap/diypets; fi' EXIT
           brew install --formula smresponsibilities/tap/diypets
           brew test smresponsibilities/tap/diypets
           diypets --version
@@ -109,8 +112,10 @@ jobs:
             "$RUNNER_TEMP/gui-venv/bin/pip" install Pillow==12.0.0
             python="$RUNNER_TEMP/gui-venv/bin/python"
           fi
-          trap 'brew uninstall smresponsibilities/tap/diypets' EXIT
-          bash scripts/with_ci_desktop.sh "$python" scripts/capture_unix_desktop.py --app diypets --bin-dir "$(brew --prefix smresponsibilities/tap/diypets)/libexec" --out "$RUNNER_TEMP/brew-desktop" --allow-unavailable-macos
+          bash scripts/with_ci_desktop.sh "$python" scripts/capture_unix_desktop.py --app diypets --bin-dir "$(brew --prefix smresponsibilities/tap/diypets)/bin" --out "$RUNNER_TEMP/brew-desktop" --allow-unavailable-macos
+          brew uninstall smresponsibilities/tap/diypets
+          test ! -x "$(brew --prefix)/bin/diypets"
+          trap - EXIT
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -145,6 +150,7 @@ jobs:
             namcap PKGBUILD ./diypets-[0-9]*.pkg.tar.zst | tee /work/namcap.txt
             if grep -Eq "(^|[[:space:]])E:" /work/namcap.txt; then exit 1; fi
             pacman -U --noconfirm ./diypets-[0-9]*.pkg.tar.zst
+            trap "pacman -R --noconfirm diypets" EXIT
             for binary in diypets diypets-settings diypets-creator; do
               ldd "/usr/lib/diypets/$binary" | tee "/tmp/$binary.ldd"
               if grep -q "not found" "/tmp/$binary.ldd"; then exit 1; fi
@@ -154,12 +160,11 @@ jobs:
             runuser -u builder -- diypets-settings --check-builtins
             test -x /usr/bin/diypets-creator
             install -d -o builder -g builder /work/desktop
-            trap "pacman -R --noconfirm diypets" EXIT
-            runuser -u builder -- /usr/lib/diypets/diypets-creator --help
-            runuser -u builder -- bash /test-scripts/with_ci_desktop.sh python /test-scripts/capture_unix_desktop.py --app diypets --bin-dir /usr/lib/diypets --out /work/desktop
-            trap - EXIT
+            runuser -u builder -- /usr/bin/diypets-creator --help
+            runuser -u builder -- bash /test-scripts/with_ci_desktop.sh python /test-scripts/capture_unix_desktop.py --app diypets --bin-dir /usr/bin --out /work/desktop
             pacman -R --noconfirm diypets
             test ! -e /usr/bin/diypets
+            trap - EXIT
             chmod 644 /work/.SRCINFO
           '
       - uses: actions/upload-artifact@v4
