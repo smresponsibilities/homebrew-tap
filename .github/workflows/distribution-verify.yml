@@ -103,7 +103,7 @@ jobs:
         run: |
           set -euo pipefail
           docker run --rm -v "$PWD/candidate/aur:/work" archlinux:base-devel bash -euc '
-            pacman -Syu --noconfirm --needed sudo rust pkgconf gtk3 libayatana-appindicator libx11 libxcb libxkbcommon libxkbcommon-x11 libglvnd wayland xdotool
+            pacman -Syu --noconfirm --needed sudo rust pkgconf namcap gtk3 libayatana-appindicator libx11 libxcb libxkbcommon libxkbcommon-x11 libglvnd wayland xdotool
             useradd -m builder
             mkdir -p /home/builder/pkg
             cp /work/PKGBUILD /home/builder/pkg/
@@ -111,6 +111,8 @@ jobs:
             cd /home/builder/pkg
             runuser -u builder -- makepkg --noconfirm
             runuser -u builder -- makepkg --printsrcinfo > /work/.SRCINFO
+            namcap PKGBUILD ./diypets-[0-9]*.pkg.tar.zst | tee /work/namcap.txt
+            if grep -Eq "(^|[[:space:]])E:" /work/namcap.txt; then exit 1; fi
             pacman -U --noconfirm ./diypets-[0-9]*.pkg.tar.zst
             for binary in diypets diypets-settings diypets-creator; do
               ldd "/usr/lib/diypets/$binary" | tee "/tmp/$binary.ldd"
@@ -130,5 +132,31 @@ jobs:
           path: |
             candidate/aur/PKGBUILD
             candidate/aur/.SRCINFO
+            candidate/aur/namcap.txt
           include-hidden-files: true
+          if-no-files-found: error
+
+  aur-name-check:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Read current package registry before submission
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --retry 3 --get 'https://aur.archlinux.org/rpc/v5/info' --data-urlencode 'arg[]=diypets' --data-urlencode 'arg[]=diypets-bin' > aur-name-check.json
+          python3 - <<'PY'
+          import json
+          data = json.load(open("aur-name-check.json"))
+          if data.get("type") != "multiinfo" or data.get("resultcount") != len(data["results"]):
+              raise ValueError("Unexpected AUR RPC response")
+          print(json.dumps(data, indent=2))
+          if data["resultcount"]:
+              print("Existing package name: check ownership before any submission.")
+          else:
+              print("Neither candidate name is listed in AUR.")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aur-name-check
+          path: aur-name-check.json
           if-no-files-found: error
