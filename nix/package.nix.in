@@ -1,0 +1,74 @@
+{
+  lib,
+  rustPlatform,
+  fetchurl,
+  pkg-config,
+  wrapGAppsHook3,
+  makeWrapper,
+  writableTmpDirAsHomeHook,
+  gtk3,
+  glib,
+  libayatana-appindicator,
+  libx11,
+  libxcb,
+  libxkbcommon,
+  libxcursor,
+  libxi,
+  libxrandr,
+  libglvnd,
+  wayland,
+  xdotool,
+}:
+
+rustPlatform.buildRustPackage {
+  pname = "diypets";
+  version = "@VERSION@";
+
+  src = fetchurl {
+    url = "@SOURCE_URL@";
+    hash = "@SOURCE_HASH@";
+  };
+  # Exact lockfile extracted from the same verified source archive.
+  cargoLock.lockFile = ./Cargo.lock;
+  strictDeps = true;
+  nativeBuildInputs = [ pkg-config wrapGAppsHook3 makeWrapper writableTmpDirAsHomeHook ];
+  buildInputs = [
+    gtk3 glib libayatana-appindicator libx11 libxcb libxkbcommon
+    libxcursor libxi libxrandr libglvnd wayland xdotool
+  ];
+
+  dontWrapGApps = true;
+  postInstall = ''
+    mkdir -p "$out/libexec/diypets/assets"
+    for name in diypets diypets-settings diypets-creator; do
+      mv "$out/bin/$name" "$out/libexec/diypets/$name"
+    done
+    for pet in dog polar_bear goat stegosaurus highland_cow; do
+      cp -r "assets/$pet" "$out/libexec/diypets/assets/"
+    done
+    cp -r catalog_icons catalog.json "$out/libexec/diypets/"
+    install -Dm644 LICENSE-MIT "$out/share/licenses/diypets/LICENSE-MIT"
+    install -Dm644 LICENSE-APACHE "$out/share/licenses/diypets/LICENSE-APACHE"
+    install -Dm644 CREDITS.md "$out/share/doc/diypets/CREDITS.md"
+  '';
+
+  postFixup = ''
+    for name in diypets diypets-settings diypets-creator; do
+      makeWrapper "$out/libexec/diypets/$name" "$out/bin/$name" \
+        "''${gappsWrapperArgs[@]}" \
+        --prefix LD_LIBRARY_PATH : "${lib.makeLibraryPath [
+          libayatana-appindicator libx11 libxcb libxkbcommon libxcursor
+          libxi libxrandr libglvnd wayland
+        ]}"
+    done
+  '';
+
+  doCheck = true;
+  meta = {
+    description = "Desktop mascot engine with pet studio and MCP server";
+    homepage = "https://shivammahajan.com/diypets/";
+    license = with lib.licenses; [ mit asl20 ];
+    mainProgram = "diypets";
+    platforms = [ "x86_64-linux" ];
+  };
+}

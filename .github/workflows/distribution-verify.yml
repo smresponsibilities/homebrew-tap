@@ -1,0 +1,366 @@
+name: Verify DIYPets distribution candidates
+on:
+  pull_request:
+  repository_dispatch:
+    types: [diypets-stable-release]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Stable version (blank means latest)
+        required: false
+        type: string
+      promote:
+        description: Allow enabled registry promotion after successful gates
+        type: boolean
+        default: false
+  schedule:
+    - cron: '37 3 * * *'
+permissions:
+  contents: read
+concurrency:
+  group: distribution-${{ github.event_name == 'pull_request' && github.ref || 'stable' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  download-metrics:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Snapshot official download counters
+        run: python3 scripts/download_metrics.py
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: diypets-download-metrics
+          path: download-metrics.json
+          if-no-files-found: error
+          retention-days: 90
+  generate:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify public release archives and generate recipes
+        env:
+          VERSION: ${{ github.event_name == 'repository_dispatch' && github.event.client_payload.version || inputs.version }}
+        run: |
+          set -euo pipefail
+          python3 scripts/test_promote_distribution.py
+          python3 scripts/prepare_diypets.py --version "$VERSION"
+          ruby -c candidate/Formula/diypets.rb
+          bash -n candidate/aur/PKGBUILD
+      - uses: actions/upload-artifact@v4
+        with:
+          name: distribution-candidate
+          path: candidate
+          if-no-files-found: error
+  brew:
+    needs: generate
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      HOMEBREW_NO_ANALYTICS: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: distribution-candidate
+          path: candidate
+      - name: Linux native desktop prerequisites
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-0t64 libayatana-appindicator3-1 libxdo3 libgl1 libegl1 libxkbcommon-x11-0 libxcb-shape0 libxcb-xfixes0 libxcb-render0
+      - name: Set up Homebrew on Linux
+        if: runner.os == 'Linux'
+        run: |
+          if ! test -x /home/linuxbrew/.linuxbrew/bin/brew; then
+            NONINTERACTIVE=1 /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+          fi
+          echo /home/linuxbrew/.linuxbrew/bin >> "$GITHUB_PATH"
+          echo /home/linuxbrew/.linuxbrew/sbin >> "$GITHUB_PATH"
+      - name: Install and test the exact generated formula
+        shell: bash
+        run: |
+          set -euo pipefail
+          brew tap smresponsibilities/tap "$GITHUB_WORKSPACE"
+          cp candidate/Formula/diypets.rb "$(brew --repository smresponsibilities/tap)/Formula/diypets.rb"
+          # Install into the runner's package manager and clean up even if ABI,
+          # headless smoke, or desktop verification fails.
+          trap 'if brew list --versions smresponsibilities/tap/diypets >/dev/null 2>&1; then brew uninstall smresponsibilities/tap/diypets; fi' EXIT
+          brew install --formula smresponsibilities/tap/diypets
+          brew test smresponsibilities/tap/diypets
+          diypets --version
+          diypets --check-builtins
+          diypets-settings --check-builtins
+          test -x "$(command -v diypets-creator)"
+          diypets-creator --help
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            sudo apt-get install -y xvfb xauth xdotool x11-utils imagemagick openbox xcompmgr dbus-x11 python3-pil libgl1-mesa-dri
+            python=/usr/bin/python3
+          else
+            python3 -m venv "$RUNNER_TEMP/gui-venv"
+            "$RUNNER_TEMP/gui-venv/bin/pip" install Pillow==12.0.0
+            python="$RUNNER_TEMP/gui-venv/bin/python"
+          fi
+          bash scripts/with_ci_desktop.sh "$python" scripts/capture_unix_desktop.py --app diypets --bin-dir "$(brew --prefix smresponsibilities/tap/diypets)/bin" --out "$RUNNER_TEMP/brew-desktop" --allow-unavailable-macos
+          brew uninstall smresponsibilities/tap/diypets
+          test ! -x "$(brew --prefix)/bin/diypets"
+          trap - EXIT
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: brew-desktop-${{ runner.os }}
+          path: ${{ runner.temp }}/brew-desktop
+          if-no-files-found: warn
+  arch:
+    needs: generate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: distribution-candidate
+          path: candidate
+      - name: Build and install package inside Arch Linux
+        run: |
+          set -euo pipefail
+          docker run --rm -v "$PWD/candidate/aur:/work" -v "$PWD/scripts:/test-scripts:ro" archlinux:base-devel bash -euc '
+            set -o pipefail
+            pacman -Syu --noconfirm --needed sudo rust pkgconf namcap gtk3 libayatana-appindicator libx11 libxcb libxkbcommon libxkbcommon-x11 libglvnd wayland xdotool xorg-server-xvfb xorg-xauth xorg-xwininfo imagemagick openbox xcompmgr dbus python-pillow mesa
+            useradd -m builder
+            mkdir -p /home/builder/pkg
+            cp /work/PKGBUILD /home/builder/pkg/
+            chown -R builder:builder /home/builder/pkg
+            cd /home/builder/pkg
+            runuser -u builder -- makepkg --noconfirm
+            runuser -u builder -- makepkg --printsrcinfo > /work/.SRCINFO
+            namcap PKGBUILD ./diypets-[0-9]*.pkg.tar.zst | tee /work/namcap.txt
+            if grep -Eq "(^|[[:space:]])E:" /work/namcap.txt; then exit 1; fi
+            pacman -U --noconfirm ./diypets-[0-9]*.pkg.tar.zst
+            trap "pacman -R --noconfirm diypets" EXIT
+            for binary in diypets diypets-settings diypets-creator; do
+              ldd "/usr/lib/diypets/$binary" | tee "/tmp/$binary.ldd"
+              if grep -q "not found" "/tmp/$binary.ldd"; then exit 1; fi
+            done
+            runuser -u builder -- diypets --version
+            runuser -u builder -- diypets --check-builtins
+            runuser -u builder -- diypets-settings --check-builtins
+            test -x /usr/bin/diypets-creator
+            install -d -o builder -g builder /work/desktop
+            runuser -u builder -- /usr/bin/diypets-creator --help
+            runuser -u builder -- bash /test-scripts/with_ci_desktop.sh python /test-scripts/capture_unix_desktop.py --app diypets --bin-dir /usr/bin --out /work/desktop
+            pacman -R --noconfirm diypets
+            test ! -e /usr/bin/diypets
+            trap - EXIT
+            chmod 644 /work/.SRCINFO
+          '
+      - uses: actions/upload-artifact@v4
+        with:
+          name: verified-aur-recipe
+          path: |
+            candidate/aur/PKGBUILD
+            candidate/aur/.SRCINFO
+            candidate/aur/namcap.txt
+          include-hidden-files: true
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: aur-desktop
+          path: candidate/aur/desktop
+          if-no-files-found: warn
+
+  aur-name-check:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Read current package registry before submission
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --retry 3 --get 'https://aur.archlinux.org/rpc/v5/info' --data-urlencode 'arg[]=diypets' --data-urlencode 'arg[]=diypets-bin' > aur-name-check.json
+          python3 - <<'PY'
+          import json
+          data = json.load(open("aur-name-check.json"))
+          if data.get("type") != "multiinfo" or data.get("resultcount") != len(data["results"]):
+              raise ValueError("Unexpected AUR RPC response")
+          print(json.dumps(data, indent=2))
+          if data["resultcount"]:
+              print("Existing package name: check ownership before any submission.")
+          else:
+              print("Neither candidate name is listed in AUR.")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aur-name-check
+          path: aur-name-check.json
+          if-no-files-found: error
+
+  nix-candidate:
+    needs: generate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: distribution-candidate
+          path: candidate
+      - uses: cachix/install-nix-action@13d8dd58da0234aa297dedd986986ccb8e7f3e24
+      - name: Pin Nixpkgs revision and build
+        shell: bash
+        run: |
+          set -euo pipefail
+          nix flake metadata --json github:NixOS/nixpkgs/nixos-unstable > candidate/nix/nixpkgs-revision.json
+          rev=$(jq -er '.locked.rev' candidate/nix/nixpkgs-revision.json)
+          [[ "$rev" =~ ^[a-f0-9]{40}$ ]]
+          cat > candidate/nix/ci-build.nix <<EOF
+          let pkgs = import (builtins.getFlake "github:NixOS/nixpkgs/$rev") { system = "x86_64-linux"; }; in
+          pkgs.callPackage ./package.nix {}
+          EOF
+          nix-instantiate --parse candidate/nix/package.nix > /dev/null
+          nix build --impure --no-link --print-out-paths -L --file candidate/nix/ci-build.nix | tee candidate/nix/store-path.txt
+          out=$(cat candidate/nix/store-path.txt)
+          test -d "$out"
+          "$out/bin/diypets" --version
+          "$out/bin/diypets" --check-builtins
+          "$out/bin/diypets-settings" --check-builtins
+          test -x "$out/bin/diypets-creator"
+          test -s "$out/libexec/diypets/catalog.json"
+          for name in diypets diypets-settings diypets-creator; do
+            ldd "$out/libexec/diypets/$name" | tee "candidate/nix/$name.ldd"
+            if grep -q 'not found' "candidate/nix/$name.ldd"; then exit 1; fi
+          done
+      - name: Launch Nix-installed applications in Xvfb
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y xvfb xauth xdotool x11-utils imagemagick openbox xcompmgr dbus-x11 python3-pil libgl1-mesa-dri
+          out=$(cat candidate/nix/store-path.txt)
+          "$out/bin/diypets-creator" --help
+          rev=$(jq -er '.locked.rev' candidate/nix/nixpkgs-revision.json)
+          [[ "$rev" =~ ^[a-f0-9]{40}$ ]]
+          # The host Ubuntu Mesa ABI must not be mixed with Nix GLVND.
+          mesa=$(nix build --no-link --print-out-paths "github:NixOS/nixpkgs/$rev#mesa")
+          test -d "$mesa/lib/dri"
+          test -f "$mesa/share/glvnd/egl_vendor.d/50_mesa.json"
+          printf '%s\n' "$mesa" > candidate/nix/mesa-store-path.txt
+          # Scope graphics overrides to the installed Nix applications only.
+          # Host Xvfb, compositor, Python and screenshot tools keep host libraries.
+          DIYPETS_CI_NIX_MESA="$mesa" bash scripts/with_ci_desktop.sh /usr/bin/python3 scripts/capture_unix_desktop.py --app diypets --bin-dir "$out/bin" --out candidate/nix/desktop
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: nix-package-evidence
+          path: candidate/nix/
+          if-no-files-found: error
+
+  brew-propose:
+    needs: [generate, brew]
+    if: github.repository == 'smresponsibilities/homebrew-tap' && github.ref == 'refs/heads/main' && vars.BREW_AUTO_PROPOSE == 'true' && (github.event_name == 'schedule' || github.event_name == 'repository_dispatch' || (github.event_name == 'workflow_dispatch' && inputs.promote))
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: distribution-candidate
+          path: candidate
+      - id: plan
+        run: python3 scripts/promote_distribution.py brew
+      - name: Propose only the tested formula; never force push or merge
+        if: steps.plan.outputs.update == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.plan.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          branch="automation/diypets-$VERSION"
+          if [[ "$(gh pr list --state all --head "$branch" --json number --jq 'length')" != 0 ]]; then
+            echo "An update PR already exists for this version; no duplicate."
+            exit 0
+          fi
+          gh auth setup-git
+          git config user.name 'diypets-distribution[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          if git ls-remote --exit-code --heads origin "refs/heads/$branch" >/dev/null; then
+            git fetch origin "refs/heads/$branch:refs/remotes/origin/$branch"
+            git show "origin/$branch:Formula/diypets.rb" | cmp - candidate/Formula/diypets.rb
+            test "$(git diff --name-only "origin/main...origin/$branch")" = Formula/diypets.rb
+          else
+            git switch -c "$branch"
+            cp candidate/Formula/diypets.rb Formula/diypets.rb
+            git add Formula/diypets.rb
+            git commit -m "diypets $VERSION: verified release update"
+            git push origin "HEAD:refs/heads/$branch"
+          fi
+          gh pr create --base main --head "$branch" --title "diypets $VERSION" --body "Generated from stable release assets; macOS and Linux Homebrew install, smoke tests and removal passed in Actions run $GITHUB_RUN_ID. Review before merging."
+
+  aur-publish:
+    needs: [generate, arch, aur-name-check]
+    if: github.repository == 'smresponsibilities/homebrew-tap' && github.ref == 'refs/heads/main' && vars.AUR_AUTO_PUBLISH == 'true' && (github.event_name == 'schedule' || github.event_name == 'repository_dispatch' || (github.event_name == 'workflow_dispatch' && inputs.promote))
+    runs-on: ubuntu-24.04
+    environment: aur
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: distribution-candidate
+          path: candidate
+      - uses: actions/download-artifact@v4
+        with:
+          name: verified-aur-recipe
+          path: verified
+      - name: Check maintainer and push only verified source recipes
+        shell: bash
+        env:
+          AUR_SSH_KEY: ${{ secrets.AUR_SSH_KEY }}
+          AUR_KNOWN_HOSTS: ${{ vars.AUR_KNOWN_HOSTS }}
+          AUR_MAINTAINER: ${{ vars.AUR_MAINTAINER }}
+        run: |
+          set -euo pipefail
+          test -n "$AUR_SSH_KEY" && test -n "$AUR_KNOWN_HOSTS" && test -n "$AUR_MAINTAINER"
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          umask 077
+          printf '%s\n' "$AUR_SSH_KEY" > "$tmp/key"
+          printf '%s\n' "$AUR_KNOWN_HOSTS" > "$tmp/known_hosts"
+          unset AUR_SSH_KEY
+          ssh-keygen -F aur.archlinux.org -f "$tmp/known_hosts" >/dev/null
+          export GIT_SSH_COMMAND="ssh -i $tmp/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$tmp/known_hosts -o GlobalKnownHostsFile=/dev/null"
+          git clone ssh://aur@aur.archlinux.org/diypets.git aur-repo
+          export GITHUB_OUTPUT="$tmp/plan"
+          python3 scripts/promote_distribution.py aur
+          if ! grep -qx 'update=true' "$tmp/plan"; then exit 0; fi
+          version=$(sed -n 's/^version=//p' "$tmp/plan")
+          cp verified/PKGBUILD verified/.SRCINFO aur-repo/
+          git -C aur-repo config user.name "$AUR_MAINTAINER"
+          git -C aur-repo config user.email "$AUR_MAINTAINER@users.noreply.aur.archlinux.org"
+          git -C aur-repo add PKGBUILD .SRCINFO
+          git -C aur-repo commit -m "Update diypets to $version"
+          git -C aur-repo push origin HEAD:master
