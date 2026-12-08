@@ -254,7 +254,16 @@ jobs:
           sudo apt-get install -y xvfb xauth xdotool x11-utils imagemagick openbox xcompmgr dbus-x11 python3-pil libgl1-mesa-dri
           out=$(cat candidate/nix/store-path.txt)
           "$out/bin/diypets-creator" --help
-          bash scripts/with_ci_desktop.sh /usr/bin/python3 scripts/capture_unix_desktop.py --app diypets --bin-dir "$out/bin" --out candidate/nix/desktop
+          rev=$(jq -er '.locked.rev' candidate/nix/nixpkgs-revision.json)
+          [[ "$rev" =~ ^[a-f0-9]{40}$ ]]
+          # The host Ubuntu Mesa ABI must not be mixed with Nix GLVND.
+          mesa=$(nix build --no-link --print-out-paths "github:NixOS/nixpkgs/$rev#mesa")
+          test -d "$mesa/lib/dri"
+          test -f "$mesa/share/glvnd/egl_vendor.d/50_mesa.json"
+          printf '%s\n' "$mesa" > candidate/nix/mesa-store-path.txt
+          # Scope graphics overrides to the installed Nix applications only.
+          # Host Xvfb, compositor, Python and screenshot tools keep host libraries.
+          DIYPETS_CI_NIX_MESA="$mesa" bash scripts/with_ci_desktop.sh /usr/bin/python3 scripts/capture_unix_desktop.py --app diypets --bin-dir "$out/bin" --out candidate/nix/desktop
       - uses: actions/upload-artifact@v4
         if: always()
         with:

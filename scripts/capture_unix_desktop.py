@@ -11,6 +11,7 @@ import os
 import platform
 import re
 import signal
+import shutil
 import subprocess
 import tempfile
 import time
@@ -108,6 +109,17 @@ def main():
     report = {"app": a.app, "platform": platform.system(), "commit": os.getenv("GITHUB_SHA"),
               "status": "failed", "captures": []}
     children = []
+    child_env = dict(os.environ)
+    mesa = child_env.pop("DIYPETS_CI_NIX_MESA", None)
+    if mesa:
+        if mac or not re.fullmatch(r"/nix/store/[^/]+", mesa):
+            raise RuntimeError("Expected an absolute Nix store Mesa path on Linux")
+        child_env["LIBGL_DRIVERS_PATH"] = mesa + "/lib/dri"
+        child_env["__EGL_VENDOR_LIBRARY_FILENAMES"] = mesa + "/share/glvnd/egl_vendor.d/50_mesa.json"
+        child_env["LD_LIBRARY_PATH"] = mesa + "/lib" + (
+            ":" + child_env["LD_LIBRARY_PATH"] if child_env.get("LD_LIBRARY_PATH") else "")
+        child_env["LIBGL_ALWAYS_SOFTWARE"] = "1"
+        report["nix_mesa"] = mesa
     try:
         with tempfile.TemporaryDirectory() as tmp:
             helper = Path(tmp) / "window-probe"
@@ -146,7 +158,7 @@ def main():
                         raise RuntimeError(f"Missing installed executable {exe}")
                     with (a.out/f"{name}-stdout.txt").open("wb") as stdout, (a.out/f"{name}-stderr.txt").open("wb") as stderr:
                         # Preserve the invoked path (including Nix/Homebrew wrappers).
-                        proc = subprocess.Popen([str(exe.absolute()), *args], cwd=tmp, stdout=stdout, stderr=stderr, start_new_session=True)
+                        proc = subprocess.Popen([str(exe.absolute()), *args], cwd=tmp, stdout=stdout, stderr=stderr, start_new_session=True, env=child_env)
                         children.append(proc)
                         deadline = time.monotonic() + 45
                         while time.monotonic() < deadline:
@@ -189,6 +201,13 @@ def main():
                             proc.wait(timeout=5)
                         except ProcessLookupError:
                             proc.wait(timeout=5)
+                    if a.app == "diypets" and proc is not None:
+                        logdir = (Path.home() / "Library/Application Support/diypets/logs"
+                                  if mac else Path.home() / ".local/share/diypets/logs")
+                        for log in logdir.glob(f"{name}-*-{proc.pid}.log"):
+                            shutil.copyfile(log, a.out / log.name)
+                            print(f"=== {log.name} (last 30 lines) ===", flush=True)
+                            print("\n".join(log.read_text(errors="replace").splitlines()[-30:]), flush=True)
                     errpath = a.out / f"{name}-stderr.txt"
                     if errpath.is_file() and errpath.stat().st_size:
                         print(f"=== {name} stderr (last 30 lines) ===", flush=True)
